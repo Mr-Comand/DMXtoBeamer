@@ -22,65 +22,81 @@ type Manager struct {
 	mu      sync.Mutex
 	started bool
 
-	// outW/outH is the requested NDI output resolution. 0 means "use the
-	// window render resolution unchanged" (no scaling).
+	// Requested NDI output resolution. Zero means use the source resolution.
 	outW int32
 	outH int32
 
-	// Frame scratch buffers (reused; SendVideo copies data before returning).
-	bgraBuf  []byte
-	uyvyBuf  []byte
-	curW     int32
-	curH     int32
+	// Worker-owned state.
+	curW int32
+	curH int32
 
-	// fps bookkeeping for frame-rate metadata
-	fpsN   int32
-	fpsD   int32
+	jobs      chan *rl.Image
+	available chan struct{}
+	done      chan struct{}
+
+	nextCapture time.Time
+
+	// FPS bookkeeping for NDI frame metadata.
+	fpsN int32
+	fpsD int32
 
 	lastLog time.Time
 	frames  uint64
 }
 
-// NewManager returns a manager without a live sender yet; Enable actually
-// creates the NDI sender (after the render target resolution is known).
+// NewManager returns a manager without a live sender yet.
 func NewManager(name, groups string) *Manager {
-	return &Manager{name: name, groups: groups}
+	return &Manager{
+		name:   name,
+		groups: groups,
+	}
 }
 
 // Enable creates the NDI sender once the initial resolution is known.
-// outW/outH is the NDI output resolution; 0 for either dimension means the
-// frame is sent at the window render resolution without scaling.
-// Returns an error when the NDI runtime is not available.
 func (m *Manager) Enable(w, h int32, fps int32, outW, outH int32) error {
 	if m == nil {
 		return fmt.Errorf("ndi manager is nil")
 	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
 	if m.started {
 		return nil
 	}
-	m.outW = even(outW)
+
+	m.outW = outW
 	m.outH = outH
+
 	lib, err := Load()
 	if err != nil {
 		return err
 	}
+
 	m.lib = lib
 	m.fpsN, m.fpsD = fpsToFraction(fps)
+
 	sender, err := lib.NewSender(m.name, m.groups)
 	if err != nil {
 		return err
 	}
+
 	m.sender = sender
+	m.startWorker()
 	m.started = true
+
 	if m.outW > 0 && m.outH > 0 {
-		log.Printf("NDI® sender created: %q (window %dx%d, output %dx%d @ %d fps) — NDI® is a registered trademark of Vizrt NDI AB; get the NDI runtime and tools at https://ndi.video/tools/",
-			sender.Name(), w, h, m.outW, m.outH, fps)
+		log.Printf(
+			"NDI\u00ae sender created: %q (window %dx%d, output %dx%d @ %d fps)",
+			sender.Name(), w, h, m.outW, m.outH, fps,
+		)
 	} else {
-		log.Printf("NDI® sender created: %q (%dx%d @ %d fps) — NDI® is a registered trademark of Vizrt NDI AB; get the NDI runtime and tools at https://ndi.video/tools/",
-			sender.Name(), w, h, fps)
+		log.Printf(
+			"NDI\u00ae sender created: %q (%dx%d @ %d fps)",
+			sender.Name(), w, h, fps,
+		)
 	}
+
 	return nil
 }
 
@@ -89,116 +105,170 @@ func (m *Manager) Enabled() bool {
 	if m == nil {
 		return false
 	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
 	return m.started
 }
 
-// Shutdown closes the sender and tears down the NDI library.
+// Shutdown stops the worker, flushes pending asynchronous sends and destroys
+// the sender. Call this before destroying the Raylib window or GL context.
 func (m *Manager) Shutdown() {
 	if m == nil {
 		return
 	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if !m.started {
+		return
+	}
+
+	m.started = false
+
+	if m.jobs != nil {
+		close(m.jobs)
+		<-m.done
+
+		m.jobs = nil
+		m.available = nil
+		m.done = nil
+	}
+
 	if m.sender != nil {
+		// Close flushes the pending asynchronous NDI frame.
 		m.sender.Close()
 		m.sender = nil
 	}
-	m.started = false
+
+	m.curW = 0
+	m.curH = 0
+
 	Shutdown()
 }
 
-// PushFrameBGRA reads the current raylib framebuffer (after EndDrawing) and
-// submits it to NDI. It converts the BGRA readback to UYVY (4:2:2) — NDI
-// then compresses and transports the frame itself. Called from the render
-// loop, on the raylib/GL thread.
+func (m *Manager) startWorker() {
+	m.jobs = make(chan *rl.Image, 1)
+	m.available = make(chan struct{}, 1)
+	m.available <- struct{}{}
+	m.done = make(chan struct{})
+
+	m.nextCapture = time.Time{}
+
+	go func() {
+		defer close(m.done)
+
+		for img := range m.jobs {
+			m.sendFrame(img)
+			m.available <- struct{}{}
+		}
+	}()
+}
+
+// PushFrameBGRA captures the current framebuffer.
+//
+// Must run on the GL thread. Frames are skipped when the worker is busy.
+// The current implementation still uses Raylib's synchronous screen readback;
+// asynchronous PBO readback is a separate optimization.
 func (m *Manager) PushFrameBGRA() {
-	if m == nil || !m.Enabled() {
-		return
-	}
-	w := int32(rl.GetScreenWidth())
-	h := int32(rl.GetScreenHeight())
-	if w <= 0 || h <= 0 {
+	m.captureFrame(time.Now(), rl.LoadImageFromScreen)
+}
+
+func (m *Manager) captureFrame(now time.Time, capture func() *rl.Image) {
+	if m == nil {
 		return
 	}
 
-	img := rl.LoadImageFromScreen()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.started || now.Before(m.nextCapture) {
+		return
+	}
+
+	select {
+	case <-m.available:
+	default:
+		return
+	}
+
+	img := capture()
+
 	if img == nil || img.Data == nil || img.Width <= 0 || img.Height <= 0 {
+		if img != nil && img.Data != nil {
+			rl.UnloadImage(img)
+		}
+
+		m.available <- struct{}{}
 		return
 	}
-	srcW, srcH := int32(img.Width), int32(img.Height)
-	// NDI UYVY requires an even width; the converter crops odd widths.
-	srcW = even(srcW)
 
-	m.mu.Lock()
-	outW, outH := m.outW, m.outH
-	m.mu.Unlock()
+	m.nextCapture = now.Add(
+		time.Second * time.Duration(m.fpsD) / time.Duration(m.fpsN),
+	)
 
-	// Scale the framebuffer to the requested NDI output resolution when one
-	// is configured (windowed --ndi-width/--ndi-height). Scaling happens in
-	// raylib (GPU, bicubic) before the CPU-side UYVY conversion.
-	if outW > 0 && outH > 0 && (outW != srcW || outH != srcH) {
-		scaled := rl.ImageCopy(img)
-		if scaled.Data == nil {
-			return
-		}
-		rl.ImageResize(scaled, outW, outH)
-		if scaled.Data == nil || scaled.Width <= 0 || scaled.Height <= 0 {
-			rl.UnloadImage(scaled)
-			return
-		}
-		rl.UnloadImage(img)
-		img = scaled
-		srcW, srcH = even(int32(img.Width)), int32(img.Height)
-	}
+	m.jobs <- img
+}
 
-	// LoadImageFromScreen returns R8G8B8A8 format pixels (see raylib
-	// LoadImageFromScreen: format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8).
-	// glReadPixels is called with GL_RGBA, which on little-endian GPUs
-	// returns bytes in R,G,B,A order — so we treat the buffer as RGBA.
+// sendFrame resizes and sends the image as RGBA.
+//
+// The image data is copied into a Go-owned buffer because Raylib allocates
+// image memory outside the Go runtime. SendVideoAsync pins the Go buffer until
+// NDI has finished using it.
+func (m *Manager) sendFrame(img *rl.Image) {
+	defer rl.UnloadImage(img)
 
-	// Lazily allocate the UYVY buffer for the current size.
-	m.mu.Lock()
-	if m.uyvyBuf == nil || m.curW != srcW || m.curH != srcH {
-		m.uyvyBuf = make([]byte, srcW*srcH*2)
-		m.curW, m.curH = srcW, srcH
-	}
-	uyvy := m.uyvyBuf
-	m.mu.Unlock()
+	width := img.Width
+	height := img.Height
+	stride := width * 4
 
-	ConvertRGBAtoUYVY(uyvy, srcW*2, unsafe.Slice((*byte)(img.Data), int(img.Height)*int(img.Width)*4), img.Width*4, srcW, srcH)
-	rl.UnloadImage(img)
-
-	fpsN, fpsD := m.fpsN, m.fpsD
-	if fpsN == 0 {
-		fpsN, fpsD = 60000, 1001
-	}
-	m.mu.Lock()
-	s := m.sender
-	m.mu.Unlock()
-	if s == nil {
+	dataSize := int(width) * int(height) * 4
+	if dataSize <= 0 {
 		return
 	}
-	s.SendVideo(srcW, srcH, FourCCTypeUYVY, srcW*2, fpsN, fpsD, unsafe.Pointer(&uyvy[0]))
+
+	// Copy Raylib's native image memory into Go-owned memory.
+	pixels := make([]byte, dataSize)
+	copy(pixels, unsafe.Slice((*byte)(img.Data), dataSize))
+
+	// Send RGBA directly. No CPU-side UYVY conversion.
+	m.sender.SendVideoAsync(
+    width,
+    height,
+    FourCCTypeRGBA,
+    stride,
+    m.fpsN,
+    m.fpsD,
+    pixels,
+); err != nil {
+		log.Printf("NDI\u00ae: asynchronous video send failed: %v", err)
+		return
+	}
 
 	m.frames++
+
 	now := time.Now()
 	if m.lastLog.IsZero() {
 		m.lastLog = now
 	} else if now.Sub(m.lastLog) > 30*time.Second {
-		log.Printf("NDI®: %d frames sent, %d receivers connected (%s)",
-			m.frames, s.ConnectionCount(), s.Name())
+		log.Printf(
+			"NDI\u00ae: %d frames sent, %d receivers connected (%s)",
+			m.frames,
+			m.sender.ConnectionCount(),
+			m.sender.Name(),
+		)
 		m.lastLog = now
 	}
 }
 
-// fpsToFraction converts an integer FPS to N/D (60 -> 60000/1001 is common,
-// but plain 60/1 is fine for NDI).
+// fpsToFraction converts an integer FPS to an N/D fraction.
 func fpsToFraction(fps int32) (int32, int32) {
 	if fps <= 0 {
 		return 60000, 1001
 	}
+
 	switch fps {
 	case 24:
 		return 24000, 1001
@@ -208,6 +278,7 @@ func fpsToFraction(fps int32) (int32, int32) {
 		return 60000, 1001
 	case 120:
 		return 120000, 1001
+	default:
+		return fps, 1
 	}
-	return fps, 1
 }

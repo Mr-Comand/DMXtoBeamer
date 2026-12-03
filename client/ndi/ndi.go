@@ -1,61 +1,52 @@
-// Package ndi provides NDI® video output for the client without linking or
-// bundling the NDI SDK. The NDI runtime is loaded dynamically at runtime,
-// which keeps the binary open source and usable on machines without NDI
-// installed.
-//
-// The handful of C structs and entry points bound here are re-implemented
-// against the documented public NDI C API (see https://docs.ndi.video);
-// nothing from the NDI SDK itself is vendored or distributed with this
-// project. Users must install the NDI runtime themselves, available from
-// https://ndi.video/tools/.
-//
-// NDI® is a registered trademark of Vizrt NDI AB.
-//
 //go:build ndi
+
+// Package ndi provides NDI\u00ae video output for the client without linking or
+// bundling the NDI SDK. The NDI runtime is loaded dynamically at runtime.
+//
+// NDI\u00ae is a registered trademark of Vizrt NDI AB.
 package ndi
 
 import (
 	"fmt"
 	"log"
+	"runtime"
 	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
 
-// init prints the NDI® startup notice required by the NDI SDK license terms
-// (https://docs.ndi.video/all/developing-with-ndi/sdk/licensing). Because this
-// file is gated behind the `ndi` build tag, the notice is shown exactly on
-// builds that include NDI support, once at program start — regardless of
-// whether --ndi/--ndi-only is used.
+// init prints the NDI startup notice for builds with NDI support.
 func init() {
-	log.Println("This build includes NDI® support. NDI® is a registered trademark of Vizrt NDI AB — https://ndi.video/. " +
+	log.Println("This build includes NDI\u00ae support. NDI\u00ae is a registered trademark of Vizrt NDI AB \u2014 https://ndi.video/. " +
 		"The NDI runtime is not bundled with this application and must be installed separately (https://ndi.video/tools/).")
 }
 
-// FourCC values (little-endian four-character codes from Processing.NDI.Structs.h).
+// FourCC values from Processing.NDI.Structs.h.
 const (
-	FourCCTypeUYVY = 0x59565955 // 'UYVY' — 4:2:2 packed, 16 bits per pixel
-	FourCCTypeBGRA = 0x41524742 // 'BGRA' — uncompressed 8-bit BGRA
-	FourCCTypeBGRX = 0x58524742 // 'BGRX' — uncompressed 8-bit BGRX
+	FourCCTypeUYVY = 0x59565955 // UYVY, 4:2:2
+	FourCCTypeBGRA = 0x41524742 // BGRA, 8-bit
+	FourCCTypeBGRX = 0x58524742 // BGRX, 8-bit
+	FourCCTypeRGBA = 0x41424752 // RGBA, 8-bit
 )
 
-// Frame format types (NDIlib_frame_format_type_e).
+// Frame format types.
 const (
 	FrameFormatTypeProgressive = 1
 )
 
-// entryPoints holds the NDI entry points we need.
+// entryPoints holds the NDI entry points.
 type entryPoints struct {
-	initialize func() bool
-	destroy    func()
-	sendCreate func(pCreate *sendCreateT) unsafe.Pointer
-	sendDestroy func(instance unsafe.Pointer)
-	sendVideoV2 func(instance unsafe.Pointer, frame *videoFrameV2T)
+	initialize        func() bool
+	destroy           func()
+	sendCreate        func(pCreate *sendCreateT) unsafe.Pointer
+	sendDestroy       func(instance unsafe.Pointer)
+	sendVideoV2       func(instance unsafe.Pointer, frame *videoFrameV2T)
+	sendVideoAsync    func(instance unsafe.Pointer, frame *videoFrameV2T)
 	sendNoConnections func(instance unsafe.Pointer, timeoutMs uint32) int32
 }
 
-// videoFrameV2T mirrors NDIlib_video_frame_v2_t (Processing.NDI.Structs.h).
+// videoFrameV2T mirrors NDIlib_video_frame_v2_t.
 type videoFrameV2T struct {
 	xres               int32
 	yres               int32
@@ -67,15 +58,15 @@ type videoFrameV2T struct {
 	timecode           int64
 	data               unsafe.Pointer
 	lineStrideInBytes  int32
-	metadata           *byte // const char* — NULL = none
+	metadata           *byte
 	reserved           uint32
 	timestamp          int64
 }
 
-// sendCreateT mirrors NDIlib_send_create_t (Processing.NDI.Structs.h).
+// sendCreateT mirrors NDIlib_send_create_t.
 type sendCreateT struct {
-	ndiName    *byte // const char*
-	groups     *byte // const char*
+	ndiName    *byte
+	groups     *byte
 	clockVideo bool
 	clockAudio bool
 }
@@ -91,12 +82,8 @@ var (
 	loadErr error
 )
 
-// Load locates and initializes the NDI runtime. It is safe to call
-// multiple times; the result is cached. Returns nil (with an error) when
-// the runtime is not installed.
-//
-// The NDI runtime is not distributed with this project — it must be
-// installed by the user, available from https://ndi.video/tools/.
+// Load locates and initializes the NDI runtime.
+// The result is cached and safe to request multiple times.
 func Load() (*Library, error) {
 	libOnce.Do(func() {
 		lib, err := loadLibrary()
@@ -104,17 +91,19 @@ func Load() (*Library, error) {
 			loadErr = err
 			return
 		}
+
 		if !lib.sym.initialize() {
-			loadErr = fmt.Errorf("NDIlib_initialize failed (NDI runtime found, but initialization returned false)")
+			loadErr = fmt.Errorf("NDIlib_initialize failed")
 			return
 		}
+
 		loaded = lib
 	})
+
 	return loaded, loadErr
 }
 
-// Shutdown destroys the NDI library context. Safe to call even if Load
-// failed or was never called.
+// Shutdown destroys the NDI library context.
 func Shutdown() {
 	if loaded != nil {
 		loaded.sym.destroy()
@@ -124,63 +113,91 @@ func Shutdown() {
 	}
 }
 
-// loadLibrary tries each platform-specific candidate name and resolves the
-// entry points we need directly by symbol name — stable across NDI 4/5/6.
+// loadLibrary tries each platform-specific library name.
 func loadLibrary() (*Library, error) {
 	var lastErr error
+
 	for _, name := range libraryNames {
 		h, err := openLibrary(name)
 		if err != nil {
 			lastErr = err
 			continue
 		}
+
 		lib, err := bindLibrary(h)
 		if err == nil {
 			return lib, nil
 		}
+
 		lastErr = err
 	}
-	return nil, fmt.Errorf("NDI runtime library not found (tried %v): %w; "+
-		"please install the NDI runtime from https://ndi.video/tools/ "+
-		"(NDI® is a registered trademark of Vizrt NDI AB)", libraryNames, lastErr)
+
+	return nil, fmt.Errorf(
+		"NDI runtime library not found (tried %v): %w; install it from https://ndi.video/tools/",
+		libraryNames,
+		lastErr,
+	)
 }
 
-// bindLibrary resolves the entry points we need from a loaded handle.
+// bindLibrary resolves the NDI entry points.
 func bindLibrary(h uintptr) (*Library, error) {
 	lib := &Library{}
+
 	purego.RegisterLibFunc(&lib.sym.initialize, h, "NDIlib_initialize")
 	purego.RegisterLibFunc(&lib.sym.destroy, h, "NDIlib_destroy")
 	purego.RegisterLibFunc(&lib.sym.sendCreate, h, "NDIlib_send_create")
 	purego.RegisterLibFunc(&lib.sym.sendDestroy, h, "NDIlib_send_destroy")
 	purego.RegisterLibFunc(&lib.sym.sendVideoV2, h, "NDIlib_send_send_video_v2")
+	purego.RegisterLibFunc(&lib.sym.sendVideoAsync, h, "NDIlib_send_send_video_async_v2")
 	purego.RegisterLibFunc(&lib.sym.sendNoConnections, h, "NDIlib_send_get_no_connections")
+
 	return lib, nil
 }
 
 // Sender is a live NDI sending instance.
+//
+// All sender operations are serialized using mu.
+// pendingPin and pendingPixels keep the last asynchronous frame alive
+// until NDI has finished using it.
 type Sender struct {
+	mu sync.Mutex
+
 	instance unsafe.Pointer
 	sym      entryPoints
 	name     string
+
+	pendingPin    *runtime.Pinner
+	pendingPixels []byte
 }
 
-// NewSender creates an NDI sender. groups may be "".
-func (l *Library) NewSender(name string, groups string) (*Sender, error) {
+// NewSender creates an NDI sender. groups may be empty.
+func (l *Library) NewSender(name, groups string) (*Sender, error) {
 	if l == nil {
 		return nil, fmt.Errorf("NDI not loaded")
 	}
+
 	sc := sendCreateT{
 		ndiName:    cstr(name),
 		clockVideo: true,
 	}
+
 	if groups != "" {
 		sc.groups = cstr(groups)
 	}
+
 	inst := l.sym.sendCreate(&sc)
+
+	runtime.KeepAlive(&sc)
+
 	if inst == nil {
 		return nil, fmt.Errorf("NDIlib_send_create failed for %q", name)
 	}
-	return &Sender{instance: inst, sym: l.sym, name: name}, nil
+
+	return &Sender{
+		instance: inst,
+		sym:      l.sym,
+		name:     name,
+	}, nil
 }
 
 // Name returns the NDI source name.
@@ -188,16 +205,30 @@ func (s *Sender) Name() string {
 	if s == nil {
 		return ""
 	}
+
 	return s.name
 }
 
-// SendVideo submits a frame. With NDIlib_send_send_video_v2 the call
-// returns once the library has copied the frame data, so the buffer may be
-// reused for the next frame after it returns.
-func (s *Sender) SendVideo(xres, yres, fourCC, lineStride, frameRateN, frameRateD int32, data unsafe.Pointer) {
-	if s == nil || s.instance == nil {
+// SendVideo submits a frame synchronously.
+//
+// NDI has finished using the supplied pixel buffer when this function
+// returns. It also synchronizes any previously submitted asynchronous frame.
+func (s *Sender) SendVideo(
+	xres, yres, fourCC, lineStride int32,
+	frameRateN, frameRateD int32,
+	data unsafe.Pointer,
+) {
+	if s == nil {
 		return
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.instance == nil {
+		return
+	}
+
 	frame := videoFrameV2T{
 		xres:              xres,
 		yres:              yres,
@@ -205,32 +236,168 @@ func (s *Sender) SendVideo(xres, yres, fourCC, lineStride, frameRateN, frameRate
 		frameRateN:        frameRateN,
 		frameRateD:        frameRateD,
 		frameFormatType:   FrameFormatTypeProgressive,
-		timecode:          0, // 0 = auto-generate timecode
+		timecode:          0,
 		data:              data,
 		lineStrideInBytes: lineStride,
 	}
+
 	s.sym.sendVideoV2(s.instance, &frame)
+
+	// The synchronous send has synchronized the previous async send.
+	s.releasePendingFrame()
 }
 
-// ConnectionCount returns how many receivers are currently connected.
+// SendVideoAsync submits a frame asynchronously.
+//
+// pixels must contain at least lineStride*yres bytes.
+//
+// NDI retains access to pixels after this function returns. The buffer
+// remains pinned until the next asynchronous or synchronous send, or
+// until FlushVideoAsync or Close is called.
+//
+// Do not modify pixels after submitting them.
+func (s *Sender) SendVideoAsync(
+	xres, yres, fourCC, lineStride int32,
+	frameRateN, frameRateD int32,
+	pixels []byte,
+) error {
+	if s == nil {
+		return fmt.Errorf("NDI sender is nil")
+	}
+
+	if xres <= 0 || yres <= 0 || lineStride <= 0 {
+		return fmt.Errorf("invalid NDI frame dimensions or stride")
+	}
+
+	required := int64(lineStride) * int64(yres)
+
+	if required > int64(len(pixels)) {
+		return fmt.Errorf(
+			"NDI frame buffer too small: need %d bytes, have %d",
+			required,
+			len(pixels),
+		)
+	}
+
+	if len(pixels) == 0 {
+		return fmt.Errorf("NDI frame buffer is empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.instance == nil {
+		return fmt.Errorf("NDI sender is closed")
+	}
+
+	// Pin the new buffer before passing its pointer to NDI.
+	newPin := &runtime.Pinner{}
+	newPin.Pin(&pixels[0])
+
+	frame := videoFrameV2T{
+		xres:              xres,
+		yres:              yres,
+		FourCC:            fourCC,
+		frameRateN:        frameRateN,
+		frameRateD:        frameRateD,
+		frameFormatType:   FrameFormatTypeProgressive,
+		timecode:          0,
+		data:              unsafe.Pointer(&pixels[0]),
+		lineStrideInBytes: lineStride,
+	}
+
+	// NDI synchronizes the previous async frame during this call.
+	// It then schedules the new frame asynchronously.
+	s.sym.sendVideoAsync(s.instance, &frame)
+
+	runtime.KeepAlive(pixels)
+
+	// The previous buffer is now safe to release.
+	s.releasePendingFrame()
+
+	// Keep the new buffer pinned until the next synchronization.
+	s.pendingPin = newPin
+	s.pendingPixels = pixels
+
+	return nil
+}
+
+// FlushVideoAsync waits until NDI has finished using the last
+// asynchronously submitted frame.
+func (s *Sender) FlushVideoAsync() {
+	if s == nil {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.instance == nil {
+		return
+	}
+
+	if s.pendingPin == nil {
+		return
+	}
+
+	// A NULL frame synchronizes all outstanding asynchronous sends.
+	s.sym.sendVideoAsync(s.instance, nil)
+
+	s.releasePendingFrame()
+}
+
+// releasePendingFrame releases the previously submitted pixel buffer.
+//
+// The caller must hold s.mu.
+func (s *Sender) releasePendingFrame() {
+	if s.pendingPin != nil {
+		s.pendingPin.Unpin()
+		s.pendingPin = nil
+	}
+
+	s.pendingPixels = nil
+}
+
+// ConnectionCount returns the number of connected receivers.
 func (s *Sender) ConnectionCount() int {
-	if s == nil || s.instance == nil {
+	if s == nil {
 		return 0
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.instance == nil {
+		return 0
+	}
+
 	return int(s.sym.sendNoConnections(s.instance, 0))
 }
 
-// Close destroys the sender instance.
+// Close synchronizes outstanding frames and destroys the sender.
 func (s *Sender) Close() {
-	if s == nil || s.instance == nil {
+	if s == nil {
 		return
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.instance == nil {
+		return
+	}
+
+	// Finish all asynchronous sends before releasing their buffers.
+	if s.pendingPin != nil {
+		s.sym.sendVideoAsync(s.instance, nil)
+		s.releasePendingFrame()
+	}
+
 	s.sym.sendDestroy(s.instance)
 	s.instance = nil
 }
 
-// cstr allocates a NUL-terminated copy of s. The backing array is kept
-// alive by the returned pointer.
+// cstr allocates a NUL-terminated string.
 func cstr(s string) *byte {
 	b := append([]byte(s), 0)
 	return &b[0]

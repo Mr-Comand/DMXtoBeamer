@@ -1,4 +1,4 @@
-// NDI® is a registered trademark of Vizrt NDI AB, https://ndi.video/
+// NDI\u00ae is a registered trademark of Vizrt NDI AB, https://ndi.video/
 //
 //go:build ndi
 
@@ -17,28 +17,24 @@ import (
 // `ndi`). Builds without the tag use output_hook_noop.go instead.
 
 // outputManager is the process-wide streaming output manager. It is created
-// by InitOutput when --ndi or --ndi-only is active and receives one frame per
-// rendered frame after EndDrawing.
+// by InitOutput when --ndi or --ndi-only is active.
 var outputManager *ndi.Manager
 
-// outputOnlyMode records headless mode (no visible window) for the render loop.
+// outputOnlyMode records headless mode (no visible window).
 var outputOnlyMode bool
 
-// outputTargetW/outputTargetH is the requested streaming output resolution
-// (0 = send the window render resolution unchanged). Set by InitOutput from
-// --ndi-width and --ndi-height, which now apply in windowed mode too.
+// outputTargetW/outputTargetH is the requested streaming output resolution.
+// A value of 0 means the window render resolution.
 var (
 	outputTargetW int32
 	outputTargetH int32
 )
 
-// outputFirstFrameLogged makes the one-time "first frame sent" hint log fire once.
+// outputFirstFrameLogged makes the one-time startup log fire once.
 var outputFirstFrameLogged bool
 
-// InitOutput prepares the streaming output. Call before InitWindowEx. When
-// onlyMode is true, no visible window will be opened later (headless
-// --ndi-only mode). outW/outH is the output resolution (0 = window render
-// resolution).
+// InitOutput prepares the streaming output. Call before InitWindowEx.
+// outW/outH is the output resolution (0 = window render resolution).
 func InitOutput(name, groups string, onlyMode bool, outW, outH int32) {
 	outputOnlyMode = onlyMode
 	outputTargetW = outW
@@ -46,75 +42,79 @@ func InitOutput(name, groups string, onlyMode bool, outW, outH int32) {
 	outputManager = ndi.NewManager(name, groups)
 }
 
-// OutputManager returns the manager (nil when the output is not active).
+// OutputManager returns the manager (nil when output is inactive).
 func OutputManager() *ndi.Manager {
 	return outputManager
 }
 
 // enableOutput creates the streaming sender once the render resolution is
-// known. Called from the render path on the GL thread.
+// known. Call this from the render path after the GL context is initialized.
 func enableOutput(w, h int32) {
 	if outputManager == nil || outputManager.Enabled() {
 		return
 	}
-	// config.Cfg may be nil in production (configuration arrives via
-	// WebSocket); fall back to the same 60 fps default as window init.
+
 	fps := int32(60)
 	if cfg := config.Cfg; cfg != nil && cfg.Window.MaxFPS > 0 {
 		fps = cfg.Window.MaxFPS
 	}
+
 	if err := outputManager.Enable(w, h, fps, outputTargetW, outputTargetH); err != nil {
-		// NDI runtime missing: windowed mode keeps running without the
-		// stream, headless mode cannot fulfill its purpose and exits in
-		// main().
-		log.Printf("NDI® output disabled: %v", err)
+		log.Printf("NDI\u00ae output disabled: %v", err)
 		outputManager = nil
 	}
 }
 
-// pushOutputFrame reads the finished framebuffer and hands it to the streaming
-// sender. Must be called from the raylib/GL thread, right after
-// rl.EndDrawing().
+// pushOutputFrame captures the current rendered frame and submits it to NDI.
+//
+// IMPORTANT:
+// Call this after all drawing commands, but BEFORE rl.EndDrawing().
+// This must run on the GL context-owning thread.
+//
+// The Manager should perform the asynchronous PBO readback and hand completed
+// frames to its NDI worker. Do not perform a blocking GPU readback here.
 func pushOutputFrame() {
 	if outputManager == nil {
 		return
 	}
+
 	outputManager.PushFrameBGRA()
+
 	if !outputFirstFrameLogged {
 		outputFirstFrameLogged = true
-		log.Println("NDI®: first frame sent — the source should now appear in NDI receivers (discovery may take a few seconds). " +
-			"If no receiver connects: mDNS discovery uses UDP port 5353 (allow it in the firewall) or connect to the sender by IP address.")
+		log.Println(
+			"NDI\u00ae: first frame submitted \u2014 the source should now appear in NDI receivers. " +
+				"If no receiver connects: mDNS discovery uses UDP port 5353 (allow it in the firewall) " +
+				"or connect to the sender by IP address.",
+		)
 	}
 }
 
-// ShutdownOutput closes the streaming sender and tears down the library.
+// ShutdownOutput closes the streaming sender and tears down the NDI library.
+// The Manager must flush pending asynchronous sends before releasing buffers.
 func ShutdownOutput() {
 	if outputManager != nil {
 		outputManager.Shutdown()
 		outputManager = nil
 	}
+
+	outputFirstFrameLogged = false
 }
 
 // InitWindowHidden prepares rendering without showing a window, for headless
-// --ndi-only mode. The window is created hidden at a fixed output resolution
-// so the GPU rendering pipeline (and hardware encoding via the compositor)
-// stays fully active.
-func InitWindowHidden(WindowName string, width, height int32) {
-	// A hidden GL window still needs a display connection on X11, so we cannot
-	// run on a truly display-less machine. Give a clean error up front.
+// --ndi-only mode. A hidden GL window still requires a display connection.
+func InitWindowHidden(windowName string, width, height int32) {
 	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-		log.Println("--ndi-only: No display available (DISPLAY/WAYLAND_DISPLAY unset); a hidden GL window is still needed to render with the GPU and will likely fail.")
+		log.Println("--ndi-only: No display available (DISPLAY/WAYLAND_DISPLAY unset); a hidden GL window still needs a display server.")
 		log.Println("--ndi-only: Run the client on a machine with a running X11/Wayland session.")
 	}
 
 	WindowWidth = int(width)
 	WindowHeight = int(height)
 
-	// The production client does not load config.yaml (configuration comes
-	// from the server via WebSocket), so Cfg may be nil here. Fall back to
-	// the defaults used elsewhere.
 	maxFPS := int32(60)
 	vsync := false
+
 	if cfg := config.Cfg; cfg != nil {
 		if cfg.Window.MaxFPS > 0 {
 			maxFPS = cfg.Window.MaxFPS
@@ -123,9 +123,10 @@ func InitWindowHidden(WindowName string, width, height int32) {
 	}
 
 	rl.SetConfigFlags(rl.FlagWindowHidden)
-	rl.InitWindow(width, height, WindowName+" Animation Client (NDI)")
+	rl.InitWindow(width, height, windowName+" Animation Client (NDI)")
+
 	if !rl.IsWindowReady() {
-		log.Println("--ndi-only: Failed to initialize the rendering window — cannot run headless.")
+		log.Println("--ndi-only: Failed to initialize the rendering window \u2014 cannot run headless.")
 		return
 	}
 
