@@ -234,15 +234,15 @@ func (m *Manager) sendFrame(img *rl.Image) {
 	copy(pixels, unsafe.Slice((*byte)(img.Data), dataSize))
 
 	// Send RGBA directly. No CPU-side UYVY conversion.
-	m.sender.SendVideoAsync(
-    width,
-    height,
-    FourCCTypeRGBA,
-    stride,
-    m.fpsN,
-    m.fpsD,
-    pixels,
-); err != nil {
+	if err := m.sender.SendVideoAsync(
+		width,
+		height,
+		FourCCTypeRGBA,
+		stride,
+		m.fpsN,
+		m.fpsD,
+		pixels,
+	); err != nil {
 		log.Printf("NDI\u00ae: asynchronous video send failed: %v", err)
 		return
 	}
